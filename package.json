@@ -1,0 +1,8 @@
+{
+  "name": "muju-rocket",
+  "private": true,
+  "description": "MUJU Rocket monorepo. Hostinger Node.js root directory is frontend/.",
+  "scripts": {
+    "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1"
+  }
+}
