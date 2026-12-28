@@ -66,7 +66,7 @@ Without live API keys the app uses adapters **in local development only**:
 - Stripe missing → development checkout that records a paid `payments` row
 - Email missing → console logger
 
-Set `OPENROUTER_API_KEY` in `/opt/moju-rocket/.env` on the Hostinger VPS (docker-compose `env_file`). GitHub Actions can also inject the same secret named `OPENROUTER_API_KEY` during VPS deploy; the value is written into the VPS `.env` and is never logged.
+Set `OPENROUTER_API_KEY` in `/opt/muju-rocket/.env` on the Hostinger VPS (docker-compose `env_file`). GitHub Actions can also inject the same secret named `OPENROUTER_API_KEY` during VPS deploy; the value is written into the VPS `.env` and is never logged.
 
 ## Tests
 
@@ -89,20 +89,19 @@ npx supabase migration up
 
 ## Hostinger
 
-The Next.js frontend is live at **https://mujurocket.com** on Hostinger Node.js hosting.
+The Next.js frontend is live at **https://mojurocket.com** on Hostinger Node.js hosting.
 
 This repo is a monorepo. Hostinger Node.js web apps run the frontend; the FastAPI API needs a VPS (or any host that can run Docker/Python). Creating an RFQ after login still needs that API (`API_PROXY_URL`).
 
 The public Supabase URL and publishable key are included in the production frontend (they are browser-public; RLS still protects data). Redeploy the Node.js app to pick them up. Never commit the **service-role** or **secret** key.
 
-After a deploy, `https://mujurocket.com/api/public-config` reports `configured: true` when login can start.
-
+After a deploy, `https://mojurocket.com/api/public-config` reports `configured: true` when login can start.
 This repo is a monorepo. Hostinger Node.js web apps can run the Next.js frontend; the FastAPI API needs a VPS (or any host that can run Docker/Python). The recommended production setup is a Hostinger VPS with Docker Compose, which serves the UI and API on one domain.
 
 ### Option A — Hostinger VPS (full app)
 
 1. Create an Ubuntu VPS and attach your domain’s A record to the VPS IP.
-2. Install Docker and clone this repository to `/opt/moju-rocket`.
+2. Install Docker and clone this repository to `/opt/muju-rocket`.
 3. Copy `.env.example` to `.env`. Set production values:
 
    - `APP_ENV=production`
@@ -117,7 +116,7 @@ This repo is a monorepo. Hostinger Node.js web apps can run the Next.js frontend
 bash scripts/deploy-hostinger.sh
 ```
 
-Nginx in `deploy/hostinger/nginx.conf` proxies `/` to Next.js and `/api` plus `/health` to FastAPI. After it is up: `curl -fsS http://127.0.0.1/health`. TLS must cover both `mujurocket.com` and `www.mujurocket.com`; see `docs/tls.md`.
+Nginx in `deploy/hostinger/nginx.conf` proxies `/` to Next.js and `/api` plus `/health` to FastAPI. After it is up: `curl -fsS http://127.0.0.1/health`. TLS must cover both `mojurocket.com` and `www.mojurocket.com`; see `docs/tls.md`.
 
 Automatic production deploys run from GitHub Actions:
 
@@ -129,7 +128,7 @@ postgres-integration, frontend-tests, e2e-playwright)
     ↓
 ONLY IF ALL REQUIRED TESTS PASS
     ↓
-automatic Hostinger deployment to /opt/moju-rocket
+automatic Hostinger deployment to /opt/muju-rocket
     ↓
 exact GitHub commit SHA deployed (github.sha)
 ```
