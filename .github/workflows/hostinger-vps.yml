@@ -1,0 +1,146 @@
+name: Hostinger VPS deploy
+
+# Emergency / manual deploy only. Automatic main deploys run from ci.yml
+# after every required release-gate job passes.
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: "Commit SHA or ref to deploy"
+        required: true
+        default: "main"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve requested ref to exact SHA
+        id: pin
+        env:
+          REQUESTED_REF: ${{ github.event.inputs.git_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REQUESTED_REF}" ]; then
+            echo "git_ref input is empty — refusing to deploy" >&2
+            exit 1
+          fi
+          if ! git fetch --no-tags origin "${REQUESTED_REF}"; then
+            echo "Failed to fetch ${REQUESTED_REF} from origin — refusing to deploy" >&2
+            exit 1
+          fi
+          SHA="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+          if [ -z "$SHA" ] || [ "${#SHA}" -ne 40 ]; then
+            echo "Failed to resolve ${REQUESTED_REF} to a full commit SHA" >&2
+            exit 1
+          fi
+          echo "Resolved ${REQUESTED_REF} -> ${SHA}"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait until VPS SSH port is reachable
+        env:
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 - <<'PY'
+          import os, socket, sys, time
+          host = os.environ.get("HOSTINGER_SSH_HOST", "").strip()
+          if not host:
+              sys.exit("HOSTINGER_SSH_HOST is empty")
+          last = None
+          attempts = 18
+          for i in range(1, attempts + 1):
+              try:
+                  socket.create_connection((host, 22), timeout=8).close()
+                  print(f"ssh port open on attempt {i}", flush=True)
+                  sys.exit(0)
+              except OSError as exc:
+                  last = exc
+                  print(f"ssh port not open (attempt {i}/{attempts}): {exc}", flush=True)
+                  time.sleep(10)
+          sys.exit(f"VPS SSH port 22 still unreachable: {last}")
+          PY
+
+      - name: Ensure DATABASE_URL on VPS .env
+        # Inject DATABASE_URL into VPS .env if the secret is set.
+        # This is required by remote-vps-release.sh for pg_dump backup
+        # before migration. The script handles empty DATABASE_URL gracefully.
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 5m
+          envs: OPENROUTER_API_KEY,DATABASE_URL
+          script: |
+            cd /opt/muju-rocket
+            if [ -n "${DATABASE_URL:-}" ] && [ -f .env ]; then
+              if grep -qE '^DATABASE_URL=' .env; then
+                echo "DATABASE_URL already in VPS .env (updating)"
+                tmp="$(mktemp)"
+                grep -vE '^DATABASE_URL=' .env > "$tmp"
+                printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> "$tmp"
+                mv "$tmp" .env
+              else
+                echo "Adding DATABASE_URL to VPS .env"
+                printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> .env
+              fi
+              echo "DATABASE_URL: PRESENT in VPS .env (value not printed)"
+            else
+              echo "DATABASE_URL not set or .env not found — deploy script will use PITR fallback"
+            fi
+            # Also ensure OPENROUTER_API_KEY is in .env (same pattern as deploy script)
+            if [ -n "${OPENROUTER_API_KEY:-}" ] && [ -f .env ]; then
+              if ! grep -qE '^OPENROUTER_API_KEY=.+' .env; then
+                echo "OPENROUTER_API_KEY missing — cannot deploy without it"
+                exit 1
+              fi
+              echo "OPENROUTER_API_KEY: PRESENT in VPS .env"
+            fi
+
+      - name: Pull, build, and verify on Hostinger VPS
+        id: ssh_deploy
+        env:
+          GIT_SHA: ${{ steps.pin.outputs.sha }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 25m
+          envs: OPENROUTER_API_KEY,GIT_SHA
+          script_path: scripts/remote-vps-release.sh
+
+      - name: Wait before SSH retry
+        if: steps.ssh_deploy.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry pull, build, and verify on Hostinger VPS
+        if: steps.ssh_deploy.outcome == 'failure'
+        env:
+          GIT_SHA: ${{ steps.pin.outputs.sha }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 25m
+          envs: OPENROUTER_API_KEY,GIT_SHA
+          script_path: scripts/remote-vps-release.sh

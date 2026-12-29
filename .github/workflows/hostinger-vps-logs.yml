@@ -1,0 +1,27 @@
+name: Hostinger VPS API logs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/hostinger-vps-logs.yml"
+      - "scripts/remote-vps-api-logs.sh"
+
+jobs:
+  logs:
+    if: ${{ vars.HOSTINGER_VPS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch API logs from Hostinger VPS
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 5m
+          script_path: scripts/remote-vps-api-logs.sh

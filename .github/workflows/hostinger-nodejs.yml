@@ -1,0 +1,26 @@
+name: Hostinger Node.js deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "scripts/hostinger_nodejs_deploy.py"
+      - ".github/workflows/hostinger-nodejs.yml"
+
+jobs:
+  deploy:
+    if: ${{ vars.HOSTINGER_NODE_DEPLOY == 'true' && vars.HOSTINGER_VPS_DEPLOY != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Upload frontend and start Hostinger build
+        env:
+          HOSTINGER_API_TOKEN: ${{ secrets.HOSTINGER_API_TOKEN }}
+          HOSTINGER_DOMAIN: ${{ secrets.HOSTINGER_DOMAIN }}
+          HOSTINGER_USERNAME: ${{ secrets.HOSTINGER_USERNAME }}
+        run: python3 scripts/hostinger_nodejs_deploy.py

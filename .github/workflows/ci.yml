@@ -1,0 +1,528 @@
+name: CI — Test Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # P0-5: Verify migration chain integrity
+  migration-check:
+    name: Migration verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify migration files exist and are ordered
+        run: |
+          MIG_DIR="supabase/migrations"
+          if [ ! -d "$MIG_DIR" ]; then
+            echo "ERROR: $MIG_DIR not found"
+            exit 1
+          fi
+          COUNT=$(find "$MIG_DIR" -name '*.sql' | wc -l)
+          echo "Found $COUNT migration files"
+          if [ "$COUNT" -lt 1 ]; then
+            echo "ERROR: No migration files found"
+            exit 1
+          fi
+          # Check for duplicate timestamps
+          DUPES=$(find "$MIG_DIR" -name '*.sql' -exec basename {} .sql \; | cut -d_ -f1 | sort | uniq -d)
+          if [ -n "$DUPES" ]; then
+            echo "ERROR: Duplicate migration timestamps: $DUPES"
+            exit 1
+          fi
+          # Verify no migration references 'version' column in schema_migrations (must be 'id')
+          if grep -rn 'ON CONFLICT (version)' "$MIG_DIR" 2>/dev/null; then
+            echo "ERROR: Found ON CONFLICT (version) — schema_migrations uses column 'id'"
+            exit 1
+          fi
+          echo "Migration chain verification: PASSED"
+
+  migration-chain:
+    name: Clean migration chain
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: muju_test
+          POSTGRES_PASSWORD: muju_test_pass
+          POSTGRES_DB: muju_chain_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install migration test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          python -m pip install --upgrade pip
+          python -m pip install psycopg2-binary
+
+      - name: Apply every migration from zero
+        env:
+          TEST_DATABASE_URL: postgresql://muju_test:muju_test_pass@localhost:5432/muju_chain_test
+        run: python scripts/test_migration_chain.py
+
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify imports
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: http://localhost:54321
+          SUPABASE_SERVICE_ROLE_KEY: test-key
+          SUPABASE_JWT_SECRET: test-jwt-secret
+        run: |
+          python -c "
+          import sys; print(f'Python: {sys.version}')
+          for mod in ['app.core.config', 'app.core.auth', 'app.db.client',
+                      'app.services.payments.stripe_service', 'app.services.payments.membership',
+                      'app.services.payments.disclosure', 'app.services.supplier_opportunities',
+                      'app.main']:
+              try:
+                  __import__(mod); print(f'OK: {mod}')
+              except Exception as e:
+                  print(f'FAIL: {mod} -> {e}'); raise
+          "
+
+      - name: Collect tests
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: http://localhost:54321
+          SUPABASE_SERVICE_ROLE_KEY: test-key
+          SUPABASE_JWT_SECRET: test-jwt-secret
+        run: |
+          python -m pytest tests/ --collect-only -q
+
+      - name: Run Phase 2.5 hardening tests
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: http://localhost:54321
+          SUPABASE_SERVICE_ROLE_KEY: test-key
+          SUPABASE_JWT_SECRET: test-jwt-secret
+        run: |
+          python -m pytest tests/test_phase25_production_hardening.py -v --tb=short
+
+      # P0-4 fix: Run FULL test suite without -x. Every test must execute.
+      - name: Run pytest (full suite)
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: http://localhost:54321
+          SUPABASE_SERVICE_ROLE_KEY: test-key
+          SUPABASE_JWT_SECRET: test-jwt-secret
+        run: |
+          set -o pipefail
+          python -m pytest tests/ -v --tb=long 2>&1 | tee /tmp/pytest-output.txt
+
+      - name: Upload pytest output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-output
+          path: /tmp/pytest-output.txt
+
+  # P1-4: PostgreSQL integration tests against disposable database
+  postgres-integration:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: muju_test
+          POSTGRES_PASSWORD: muju_test_pass
+          POSTGRES_DB: muju_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install psycopg2-binary
+
+      - name: Apply clean migration chain for integration tests
+        env:
+          TEST_DATABASE_URL: postgresql://muju_test:muju_test_pass@localhost:5432/muju_test
+        run: python ../scripts/test_migration_chain.py
+
+      - name: Run PostgreSQL integration tests
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: http://localhost:54321
+          SUPABASE_SERVICE_ROLE_KEY: test-key
+          SUPABASE_JWT_SECRET: test-jwt-secret
+          TEST_DATABASE_URL: postgresql://muju_test:muju_test_pass@localhost:5432/muju_test
+          MIGRATION_CHAIN_APPLIED: "true"
+        run: |
+          set -o pipefail
+          echo "=== PostgreSQL Integration Tests ==="
+          echo "TEST_DATABASE_URL is set: $([ -n '$TEST_DATABASE_URL' ] && echo YES || echo NO)"
+          python -m pytest tests/test_postgres_integration.py -v --tb=long 2>&1 | tee /tmp/pg-integration-output.txt
+          echo "=== Integration tests completed ==="
+
+      - name: Verify integration tests were not skipped
+        run: |
+          # Check that tests actually RAN, not just skipped
+          if grep -q "collected 0 items" /tmp/pg-integration-output.txt; then
+            echo "ERROR: No integration tests were collected!"
+            exit 1
+          fi
+          SKIPPED=$(grep -c "SKIPPED" /tmp/pg-integration-output.txt || echo "0")
+          PASSED=$(grep -c "PASSED" /tmp/pg-integration-output.txt || echo "0")
+          echo "Integration tests: PASSED=$PASSED SKIPPED=$SKIPPED"
+          if [ "$PASSED" -eq 0 ]; then
+            echo "ERROR: No integration tests passed — tests were likely skipped"
+            exit 1
+          fi
+          echo "PostgreSQL integration tests EXECUTED and PASSED"
+
+      - name: Upload integration test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-integration-output
+          path: /tmp/pg-integration-output.txt
+
+  frontend-tests:
+    name: Frontend tests + typecheck + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run vitest
+        run: npx vitest run
+
+      # P0-4 fix: TypeScript typecheck as CI gate
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      # P0-4 fix: Production build as CI gate
+      - name: Production build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://localhost:54321
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ci-placeholder
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-placeholder
+          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ci-placeholder
+          # API_PROXY_URL is the server-side env var read by next.config.ts rewrites.
+          API_PROXY_URL: http://localhost:8000
+        run: npx next build
+
+  # E2E Playwright release gate — runs after frontend build passes
+  # Starts BOTH the FastAPI backend AND the Next.js frontend so that
+  # browser → :3000 → /api/v1/* → :8000 actually works end-to-end.
+  e2e-playwright:
+    name: E2E Playwright tests
+    needs: [frontend-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── Backend setup ────────────────────────────────────────────────
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Start FastAPI backend
+        working-directory: backend
+        env:
+          APP_ENV: test
+          AI_USE_MOCK: "true"
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_JWT_SECRET: ${{ secrets.SUPABASE_JWT_SECRET }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          API_HOST: "0.0.0.0"
+          API_PORT: "8000"
+        run: |
+          uvicorn app.main:app --host 0.0.0.0 --port 8000 &
+          # Wait for backend to be healthy
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health > /dev/null 2>&1; then
+              echo "Backend healthy on :8000"
+              break
+            fi
+            echo "Waiting for backend... ($i/30)"
+            sleep 2
+          done
+          curl -sf http://localhost:8000/health || (echo "Backend failed to start" && exit 1)
+
+      # ── Frontend setup ───────────────────────────────────────────────
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      # ── E2E prerequisites ────────────────────────────────────────────
+      - name: Verify E2E credentials are present
+        env:
+          MUJU_E2E_BUYER_EMAIL: ${{ secrets.MUJU_E2E_BUYER_EMAIL }}
+          MUJU_E2E_BUYER_PASSWORD: ${{ secrets.MUJU_E2E_BUYER_PASSWORD }}
+          MUJU_E2E_SUPPLIER_EMAIL: ${{ secrets.MUJU_E2E_SUPPLIER_EMAIL }}
+          MUJU_E2E_SUPPLIER_PASSWORD: ${{ secrets.MUJU_E2E_SUPPLIER_PASSWORD }}
+        run: |
+          if [ -z "${MUJU_E2E_BUYER_EMAIL:-}" ] || [ -z "${MUJU_E2E_BUYER_PASSWORD:-}" ] || [ -z "${MUJU_E2E_SUPPLIER_EMAIL:-}" ] || [ -z "${MUJU_E2E_SUPPLIER_PASSWORD:-}" ]; then
+            echo "E2E RELEASE GATE FAILURE: Authenticated E2E credentials are missing."
+            echo "Set MUJU_E2E_BUYER_EMAIL, MUJU_E2E_BUYER_PASSWORD, MUJU_E2E_SUPPLIER_EMAIL, MUJU_E2E_SUPPLIER_PASSWORD as secrets."
+            exit 1
+          fi
+          echo "E2E credentials: PRESENT"
+
+      - name: Verify E2E does not target production
+        env:
+          MUJU_E2E_BASE_URL: ${{ secrets.MUJU_E2E_BASE_URL }}
+        run: |
+          BASE="${MUJU_E2E_BASE_URL:-http://localhost:3000}"
+          if echo "$BASE" | grep -qi 'mujurocket\.com\|www\.mujurocket'; then
+            echo "SAFETY FAILURE: E2E appears to target production ($BASE)"
+            exit 1
+          fi
+          echo "E2E target: $BASE (not production)"
+
+      # ── Run E2E ──────────────────────────────────────────────────────
+      - name: Run Playwright E2E tests
+        working-directory: frontend
+        env:
+          CI: "true"
+          MUJU_E2E_BASE_URL: http://localhost:3000
+          MUJU_E2E_BUYER_EMAIL: ${{ secrets.MUJU_E2E_BUYER_EMAIL }}
+          MUJU_E2E_BUYER_PASSWORD: ${{ secrets.MUJU_E2E_BUYER_PASSWORD }}
+          MUJU_E2E_SUPPLIER_EMAIL: ${{ secrets.MUJU_E2E_SUPPLIER_EMAIL }}
+          MUJU_E2E_SUPPLIER_PASSWORD: ${{ secrets.MUJU_E2E_SUPPLIER_PASSWORD }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
+          # API_PROXY_URL is the server-side env var read by next.config.ts rewrites.
+          # This is the authoritative E2E backend URL mechanism.
+          API_PROXY_URL: http://localhost:8000
+        run: |
+          npx playwright test --project=chromium
+          npx playwright test e2e/mobile/responsive.spec.ts --project=mobile-chrome
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/e2e-results/
+          retention-days: 7
+
+      - name: Upload Playwright screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-screenshots
+          path: frontend/e2e-results/**/test-failed-*.png
+          retention-days: 7
+
+  # Automatic Hostinger deploy — only after every required release-gate job
+  # passes on a push to main. Production secrets are not available to PRs.
+  deploy:
+    name: Deploy to Hostinger VPS
+    needs:
+      - migration-check
+      - migration-chain
+      - backend-tests
+      - postgres-integration
+      - frontend-tests
+      - e2e-playwright
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Capture and verify deployment SHA
+        run: |
+          set -euo pipefail
+          echo "Deploying GIT_SHA=${GIT_SHA}"
+          if [ "${#GIT_SHA}" -ne 40 ]; then
+            echo "github.sha is not a full 40-character SHA: ${GIT_SHA}" >&2
+            exit 1
+          fi
+          CHECKOUT_SHA="$(git rev-parse HEAD)"
+          if [ "$CHECKOUT_SHA" != "$GIT_SHA" ]; then
+            echo "Runner checkout ${CHECKOUT_SHA} != github.sha ${GIT_SHA}" >&2
+            exit 1
+          fi
+
+      - name: Wait until VPS SSH port is reachable
+        env:
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 - <<'PY'
+          import os, socket, sys, time
+          host = os.environ.get("HOSTINGER_SSH_HOST", "").strip()
+          if not host:
+              sys.exit("HOSTINGER_SSH_HOST is empty")
+          last = None
+          attempts = 18
+          for i in range(1, attempts + 1):
+              try:
+                  socket.create_connection((host, 22), timeout=8).close()
+                  print(f"ssh port open on attempt {i}", flush=True)
+                  sys.exit(0)
+              except OSError as exc:
+                  last = exc
+                  print(f"ssh port not open (attempt {i}/{attempts}): {exc}", flush=True)
+                  time.sleep(10)
+          sys.exit(f"VPS SSH port 22 still unreachable: {last}")
+          PY
+
+      - name: Ensure DATABASE_URL on VPS .env
+        # Inject DATABASE_URL into VPS .env if the secret is set.
+        # This is required by remote-vps-release.sh for pg_dump backup
+        # before migration. The script handles empty DATABASE_URL gracefully.
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 5m
+          envs: OPENROUTER_API_KEY,DATABASE_URL
+          script: |
+            cd /opt/muju-rocket
+            if [ -n "${DATABASE_URL:-}" ] && [ -f .env ]; then
+              if grep -qE '^DATABASE_URL=' .env; then
+                echo "DATABASE_URL already in VPS .env (updating)"
+                tmp="$(mktemp)"
+                grep -vE '^DATABASE_URL=' .env > "$tmp"
+                printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> "$tmp"
+                mv "$tmp" .env
+              else
+                echo "Adding DATABASE_URL to VPS .env"
+                printf 'DATABASE_URL=%s\n' "$DATABASE_URL" >> .env
+              fi
+              echo "DATABASE_URL: PRESENT in VPS .env (value not printed)"
+            else
+              echo "DATABASE_URL not set or .env not found — deploy script will use PITR fallback"
+            fi
+            # Also ensure OPENROUTER_API_KEY is in .env (same pattern as deploy script)
+            if [ -n "${OPENROUTER_API_KEY:-}" ] && [ -f .env ]; then
+              if ! grep -qE '^OPENROUTER_API_KEY=.+' .env; then
+                echo "OPENROUTER_API_KEY missing — cannot deploy without it"
+                exit 1
+              fi
+              echo "OPENROUTER_API_KEY: PRESENT in VPS .env"
+            fi
+
+      - name: Pull, build, and verify on Hostinger VPS
+        id: ssh_deploy
+        env:
+          GIT_SHA: ${{ github.sha }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 25m
+          envs: OPENROUTER_API_KEY,GIT_SHA
+          script_path: scripts/remote-vps-release.sh
+
+      - name: Wait before SSH retry
+        if: steps.ssh_deploy.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry pull, build, and verify on Hostinger VPS
+        if: steps.ssh_deploy.outcome == 'failure'
+        env:
+          GIT_SHA: ${{ github.sha }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 25m
+          envs: OPENROUTER_API_KEY,GIT_SHA
+          script_path: scripts/remote-vps-release.sh

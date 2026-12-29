@@ -1,0 +1,28 @@
+name: Hostinger TLS SAN
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/ensure-tls-sans.sh"
+      - "scripts/remote-vps-tls.sh"
+      - ".github/workflows/hostinger-tls.yml"
+
+jobs:
+  tls:
+    if: ${{ vars.HOSTINGER_VPS_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Expand www SAN and reload nginx on Hostinger VPS
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.HOSTINGER_SSH_HOST }}
+          username: ${{ secrets.HOSTINGER_SSH_USER }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: 22
+          protocol: tcp4
+          timeout: 2m
+          command_timeout: 10m
+          script_path: scripts/remote-vps-tls.sh
