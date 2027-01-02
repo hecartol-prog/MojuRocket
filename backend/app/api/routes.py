@@ -464,11 +464,6 @@ def patch_me(body: ProfilePatch, user: CurrentUser = Depends(get_current_user)):
     return updated
 
 
-@router.get("/pricing")
-def pricing():
-    return workflow.list_pricing()
-
-
 @router.get("/processes")
 def processes():
     from app.processes import list_processes
